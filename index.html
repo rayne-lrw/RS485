@@ -3,6 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- Only the inline script below may run (matched by its SHA-256). After editing that script, update the hash:
+     python3 -c "import re,hashlib,base64;s=re.search(r'<script>(\n.*?)</script>',open('index.html',encoding='utf-8').read(),re.S).group(1);print(base64.b64encode(hashlib.sha256(s.encode()).digest()).decode())" -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-fxWPKMw/PKaDplhGSzKRzhn+2AVRBnjlD1qfeViiPmg='; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src data:; base-uri 'none'; form-action 'none'">
 <title>Modbus RTU 測試台</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <!-- favicon: RS485 differential pair, line A and its inverted line B -->
@@ -1118,7 +1121,5 @@ buildGrid();
 showPort();
 renderConn();
 </script>
-<script data-goatcounter="https://rayne-lrw.goatcounter.com/count"
-        async src="https://gc.zgo.at/count.js"></script>
 </body>
 </html>
