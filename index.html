@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <!-- Only the inline script below may run (matched by its SHA-256). After editing that script, update the hash:
      python3 -c "import re,hashlib,base64;s=re.search(r'<script>(\n.*?)</script>',open('index.html',encoding='utf-8').read(),re.S).group(1);print(base64.b64encode(hashlib.sha256(s.encode()).digest()).decode())" -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-fxWPKMw/PKaDplhGSzKRzhn+2AVRBnjlD1qfeViiPmg='; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-iqG3I+ivoQ/4Y1L50Z9O3Y/i5SDsSDVd8n+Me6IKZBY='; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src data:; base-uri 'none'; form-action 'none'">
 <title>Modbus RTU 測試台</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <!-- favicon: RS485 differential pair, line A and its inverted line B -->
@@ -80,6 +80,7 @@ select:disabled,input:disabled{opacity:.55}
 
 .notice{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;padding:10px 14px;border-radius:6px;background:var(--warn-bg);color:var(--warn-fg);border:1px solid var(--line);font-size:.9rem}
 .notice button{background:none;border:0;color:inherit;font:600 .85rem var(--f-ui);cursor:pointer;padding:2px 4px}
+.notice a{color:inherit;font-weight:600;overflow-wrap:anywhere}
 
 /* main area */
 .main{display:grid;grid-template-columns:270px minmax(0,1fr);gap:12px;align-items:start}
@@ -218,6 +219,7 @@ table.grid{width:100%;border-collapse:collapse;font-size:.88rem}
     </div>
   </header>
 
+  <div class="notice" id="framed" role="alert" hidden><span>為了安全，本工具不能嵌入在其他網頁裡使用。請直接開啟：<a id="selfLink" target="_blank" rel="noopener"></a></span></div>
   <div class="notice" id="unsupported" role="alert" hidden><span>這個瀏覽器不支援 Web Serial，無法連接序列埠。請改用電腦版 Chrome 或 Edge 開啟本頁。</span></div>
   <div class="notice" id="notice" role="alert" hidden><span id="noticeText"></span><button type="button" id="noticeClose">關閉</button></div>
 
@@ -402,18 +404,65 @@ const DEFAULTS = () => ({
   active: null,
 });
 let state;
+// Saved settings are untrusted: another page on the same origin, or someone at a shared
+// computer, can edit them. A tampered window could otherwise turn a "read" into a write.
+const BAUDS = [1200, 2400, 4800, 9600, 14400, 19200, 38400, 57600, 115200];
+const FMT_KEYS = new Set(FMTS.map(f => f[0]));
+const READ_FCS = [1, 2, 3, 4];
+const isInt = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
+function cleanConn(c) {
+  const o = DEFAULTS().conn;
+  if (!c || typeof c !== 'object') return o;
+  if (BAUDS.includes(c.baud)) o.baud = c.baud;
+  if (c.dataBits === 7 || c.dataBits === 8) o.dataBits = c.dataBits;
+  if (['none', 'even', 'odd'].includes(c.parity)) o.parity = c.parity;
+  if (c.stopBits === 1 || c.stopBits === 2) o.stopBits = c.stopBits;
+  if (isInt(c.timeout, 20, 10000)) o.timeout = c.timeout;
+  if (isInt(c.delay, 0, 5000)) o.delay = c.delay;
+  o.base1 = c.base1 === true;
+  o.rts = c.rts === true;
+  return o;
+}
+function cleanWindow(w, base1) {
+  if (!w || typeof w !== 'object' || typeof w.id !== 'string' || !/^w[0-9a-z]{1,24}$/.test(w.id)) return null;
+  const lo = base1 ? 1 : 0;
+  if (!READ_FCS.includes(w.fc) || !isInt(w.slave, 1, 247) || !isInt(w.addr, lo, 65535 + lo)
+      || !isInt(w.qty, 1, maxQty(w.fc)) || w.addr - lo + w.qty > 65536 || !isInt(w.scan, 50, 3600000)) return null;
+  const rows = {};
+  if (w.rows && typeof w.rows === 'object') {
+    for (const [k, r] of Object.entries(w.rows)) {
+      const i = Number(k);
+      if (!isInt(i, 0, w.qty - 1) || !r || typeof r !== 'object') continue;
+      const row = {};
+      if (typeof r.alias === 'string') row.alias = r.alias.slice(0, 100);
+      if (FMT_KEYS.has(r.fmt)) row.fmt = r.fmt;
+      rows[i] = row;
+    }
+  }
+  return {id:w.id, name: typeof w.name === 'string' ? w.name.slice(0, 40) : '', slave:w.slave, fc:w.fc,
+    addr:w.addr, qty:w.qty, scan:w.scan, enabled: w.enabled === true, rows};
+}
 function load() {
   state = DEFAULTS();
+  let dropped = 0;
   try {
     const s = JSON.parse(localStorage.getItem(KEY) || 'null');
-    if (s) {
-      Object.assign(state.conn, s.conn || {});
-      Object.assign(state.ui, s.ui || {});
-      if (Array.isArray(s.windows)) state.windows = s.windows;
+    if (s && typeof s === 'object') {
+      state.conn = cleanConn(s.conn);
+      state.ui.monOpen = !!(s.ui && s.ui.monOpen === true);
+      if (Array.isArray(s.windows)) {
+        const ids = new Set();
+        for (const raw of s.windows.slice(0, 100)) {
+          const w = cleanWindow(raw, state.conn.base1);
+          if (w && !ids.has(w.id)) { ids.add(w.id); state.windows.push(w); } else dropped++;
+        }
+        dropped += Math.max(0, s.windows.length - 100);
+      }
       state.active = s.active;
     }
   } catch (e) {}
   if (!state.windows.some(w => w.id === state.active)) state.active = state.windows[0] ? state.windows[0].id : null;
+  return dropped;
 }
 let saveT;
 function save() {
@@ -433,9 +482,14 @@ const maxQty = fc => fc <= 2 ? 2000 : 125;
 
 /* ---------- serial transport ---------- */
 const rx = {buf: [], notify: null};
+const RX_MAX = 512; // the longest Modbus RTU frame is 256 bytes
 function onRx(chunk) {
-  for (const b of chunk) rx.buf.push(b);
-  if (rx.notify) rx.notify();
+  if (!rx.notify) return; // nothing is waiting for a reply: drop stray bytes and line noise
+  for (const b of chunk) {
+    if (rx.buf.length >= RX_MAX) break;
+    rx.buf.push(b);
+  }
+  rx.notify();
 }
 class SerialTransport {
   constructor(port) { this.port = port; this.label = portLabel(port); }
@@ -552,6 +606,11 @@ async function modbus(slave, pdu) {
 
 async function pollWindow(w) {
   const r = rt(w), a = wireAddr(w.addr);
+  // a poll must only ever send a read request
+  if (!READ_FCS.includes(w.fc) || !isInt(w.slave, 1, 247) || !isInt(a, 0, 65535) || !isInt(w.qty, 1, maxQty(w.fc))) {
+    r.err++; r.lastErr = '讀取設定無效，已停止送出'; r.fix = null; refresh(w);
+    return;
+  }
   r.tx++;
   const res = await modbus(w.slave, [w.fc, a >> 8, a & 255, w.qty >> 8, w.qty & 255]);
   let err = res.err, fix = res.fix;
@@ -786,7 +845,10 @@ function buildGrid() {
   for (let i = 0; i < w.qty; i++) {
     const row = w.rows[i] || {};
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td class="addr">${w.addr + i}<small>${plcRef(w, i)}</small></td><td></td><td></td><td></td>`;
+    const addrCell = document.createElement('td'), ref = document.createElement('small');
+    addrCell.className = 'addr'; addrCell.textContent = String(w.addr + i);
+    ref.textContent = plcRef(w, i); addrCell.appendChild(ref);
+    tr.append(addrCell, document.createElement('td'), document.createElement('td'), document.createElement('td'));
     const alias = document.createElement('input');
     alias.className = 'alias'; alias.value = row.alias || ''; alias.placeholder = '點此命名'; alias.id = `alias-${w.id}-${i}`;
     alias.setAttribute('aria-label', `位址 ${w.addr + i} 的別名`);
@@ -954,10 +1016,18 @@ function buildWrite() {
   if (a + (fc === 5 || fc === 6 ? 1 : values.length) > 65536) throw '寫入範圍超出位址 65535';
   return {slave, fc, addr, pdu};
 }
+// broadcasting (ID 0) writes every device on the bus, so it takes a second, explicit click
+let bcastArmed = false;
+function disarmBroadcast() {
+  bcastArmed = false;
+  $('dSend').textContent = '送出';
+  $('dSend').classList.remove('arm');
+}
 function updateDlg() {
   const fc = Number($('dFc').value);
+  disarmBroadcast();
   $('dFmtWrap').hidden = fc === 5 || fc === 15;
-  $('dHint').textContent = HINTS[fc];
+  $('dHint').textContent = HINTS[fc] + (Number($('dSlave').value) === 0 ? ' 從站 ID 0 是廣播，會寫入匯流排上的所有設備。' : '');
   try {
     const b = buildWrite();
     $('dPrev').innerHTML = `<span>將送出 Tx：</span>${hex(withCrc([b.slave, ...b.pdu]))}`;
@@ -972,6 +1042,13 @@ async function submitWrite(ev) {
   let b;
   try { b = buildWrite(); } catch (e) { $('dErr').textContent = e; $('dErr').hidden = false; return; }
   if (!transport) { $('dErr').textContent = '尚未連線，請先按「連線」。'; $('dErr').hidden = false; return; }
+  if (b.slave === 0 && !bcastArmed) {
+    bcastArmed = true;
+    $('dSend').textContent = '確認廣播到所有設備';
+    $('dSend').classList.add('arm');
+    return;
+  }
+  disarmBroadcast();
   $('dSend').disabled = true;
   const ctx = dlgCtx;
   const res = await onBus(() => modbus(b.slave, b.pdu));
@@ -1113,13 +1190,25 @@ function bind() {
   } catch (e) {}
 }
 
-load();
-bind();
-buildList();
-renderDef();
-buildGrid();
-showPort();
-renderConn();
+// Another site could embed this page (allow="serial") and lay fake buttons over it to make
+// the user connect or write. Pages cannot send a frame-blocking header, so refuse to start.
+function isFramed() { try { return window.self !== window.top; } catch (e) { return true; } }
+if (isFramed()) {
+  $('selfLink').href = location.href; $('selfLink').textContent = location.href;
+  $('framed').hidden = false;
+  document.querySelector('.main').hidden = true;
+  $('mon').hidden = true;
+  document.querySelectorAll('button, input, select').forEach(el => { el.disabled = true; });
+} else {
+  const dropped = load();
+  bind();
+  buildList();
+  renderDef();
+  buildGrid();
+  showPort();
+  renderConn();
+  if (dropped) showNotice(`已略過 ${dropped} 個內容無效的讀取視窗。儲存的設定可能被修改過，請檢查剩下的讀取視窗是否正確。`);
+}
 </script>
 </body>
 </html>
